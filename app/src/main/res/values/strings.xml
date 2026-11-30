@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Eternity Macro</string>
+    <string name="accessibility_label">Eternity Macro controls</string>
+    <string name="accessibility_description">Sends the tap actions you configure, only while Roblox is the active app. You control when a route starts and stops.</string>
+</resources>
