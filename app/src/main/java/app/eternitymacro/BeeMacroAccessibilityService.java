@@ -25,16 +25,18 @@ import org.json.JSONObject;
 public class BeeMacroAccessibilityService extends AccessibilityService {
     private static final String PREFS = "macro_settings";
     private static final String ROBLOX_PACKAGE = "com.roblox.client";
-    private static final long QUEST_SCAN_INTERVAL_MS = 12000;
+    private static final String DEFAULT_BACKPACK_PATTERNS =
+            "bag full\nbackpack full\nhive is full\npack is full";
     private static final long QUEST_ACTION_COOLDOWN_MS = 15000;
     private static BeeMacroAccessibilityService instance;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Runnable questScanRunnable = this::scanQuestButtons;
+    private final Runnable questScanRunnable = this::scanAutomation;
     private final Runnable routeStepRunnable = this::executeNext;
     private boolean running;
     private boolean repeatForever;
     private boolean questAutomationEnabled;
+    private boolean backpackMonitoringEnabled;
     private boolean questScanInProgress;
     private int routeIndex;
     private int loopsRemaining;
@@ -51,9 +53,11 @@ public class BeeMacroAccessibilityService extends AccessibilityService {
         instance = this;
         questAutomationEnabled = getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getBoolean("auto_quest_buttons", false);
+        backpackMonitoringEnabled = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean("backpack_monitor_enabled", false);
         setStatus(questAutomationEnabled
                 ? "Auto quest buttons enabled" : "Ready · route stopped");
-        if (questAutomationEnabled) handler.post(questScanRunnable);
+        if (isScreenMonitoringEnabled()) handler.post(questScanRunnable);
     }
 
     @Override
@@ -63,6 +67,7 @@ public class BeeMacroAccessibilityService extends AccessibilityService {
     @Override
     public void onInterrupt() {
         setQuestAutomationEnabled(false);
+        setBackpackMonitoringEnabled(false);
         stopRoute("Interrupted by Android");
     }
 
@@ -70,6 +75,7 @@ public class BeeMacroAccessibilityService extends AccessibilityService {
     public void onDestroy() {
         handler.removeCallbacksAndMessages(null);
         questAutomationEnabled = false;
+        backpackMonitoringEnabled = false;
         stopRoute("Service disconnected");
         if (instance == this) instance = null;
         super.onDestroy();
@@ -119,16 +125,184 @@ public class BeeMacroAccessibilityService extends AccessibilityService {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putBoolean("auto_quest_buttons", enabled).apply();
         handler.removeCallbacks(questScanRunnable);
-        if (enabled) {
-            setStatus("Auto quest buttons enabled");
+        if (enabled || backpackMonitoringEnabled) {
+            if (enabled) {
+                lastQuestActionAt = 0;
+                setStatus("Auto quest buttons enabled");
+            }
             handler.post(questScanRunnable);
         } else if (!running) {
             setStatus("Ready · route stopped");
         }
     }
 
+    public void setBackpackMonitoringEnabled(boolean enabled) {
+        backpackMonitoringEnabled = enabled;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putBoolean("backpack_monitor_enabled", enabled).apply();
+        handler.removeCallbacks(questScanRunnable);
+        if (enabled || questAutomationEnabled) {
+            if (enabled) {
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString("backpack_status", "Waiting for Roblox screen").apply();
+            }
+            handler.post(questScanRunnable);
+        } else {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString("backpack_status", "Monitoring off").apply();
+        }
+    }
+
+    public boolean isBackpackMonitoringEnabled() {
+        return backpackMonitoringEnabled;
+    }
+
     public boolean isQuestAutomationEnabled() {
         return questAutomationEnabled;
+    }
+
+    private boolean isScreenMonitoringEnabled() {
+        return questAutomationEnabled || backpackMonitoringEnabled;
+    }
+
+    private long scanIntervalMillis() {
+        int seconds = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getInt("screen_scan_interval", 12);
+        return Math.max(5, Math.min(60, seconds)) * 1000L;
+    }
+
+    private void scanAutomation() {
+        if (!isScreenMonitoringEnabled() || questScanInProgress) return;
+        if (!isRobloxForeground()) {
+            handler.postDelayed(questScanRunnable, scanIntervalMillis());
+            return;
+        }
+        if (questAutomationEnabled
+                && System.currentTimeMillis() - lastQuestActionAt < QUEST_ACTION_COOLDOWN_MS) {
+            handler.postDelayed(questScanRunnable, scanIntervalMillis());
+            return;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            if (questAutomationEnabled) {
+                setStatus("Auto quest buttons need Android 11+");
+                setQuestAutomationEnabled(false);
+            }
+            if (backpackMonitoringEnabled) {
+                setBackpackMonitoringEnabled(false);
+            }
+            return;
+        }
+
+        questScanInProgress = true;
+        handler.removeCallbacks(routeStepRunnable);
+        takeScreenshot(Display.DEFAULT_DISPLAY, command -> handler.post(command),
+                new TakeScreenshotCallback() {
+                    @Override
+                    public void onSuccess(ScreenshotResult result) {
+                        Bitmap bitmap = copyScreenshot(result);
+                        if (bitmap == null) {
+                            finishQuestScan("Screen capture unavailable");
+                            return;
+                        }
+                        recognizeAutomationScreen(bitmap);
+                    }
+
+                    @Override
+                    public void onFailure(int errorCode) {
+                        android.util.Log.w("EternityMacro",
+                                "Automation screen capture failed with code " + errorCode);
+                        finishQuestScan("Screen scan failed");
+                    }
+                });
+    }
+
+    private void recognizeAutomationScreen(Bitmap bitmap) {
+        TextRecognizer recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+        recognizer.process(InputImage.fromBitmap(bitmap, 0))
+                .addOnSuccessListener(result -> {
+                    if (!isRobloxForeground()) {
+                        finishQuestScan("Roblox is not active");
+                        return;
+                    }
+                    updateBackpackStatus(result.getText());
+                    if (!questAutomationEnabled) {
+                        finishQuestScan("Backpack screen check complete");
+                        return;
+                    }
+                    Rect target = null;
+                    int bestPriority = Integer.MAX_VALUE;
+                    for (com.google.mlkit.vision.text.Text.TextBlock block : result.getTextBlocks()) {
+                        String label = block.getText().trim().replaceAll("\\s+", " ")
+                                .toLowerCase(java.util.Locale.ROOT);
+                        int priority = questButtonPriority(label);
+                        if (priority < bestPriority && block.getBoundingBox() != null) {
+                            bestPriority = priority;
+                            target = block.getBoundingBox();
+                        }
+                    }
+                    if (target == null) {
+                        finishQuestScan("Screen check complete");
+                        return;
+                    }
+                    tapQuestButton(bitmap, target);
+                })
+                .addOnFailureListener(error -> {
+                    android.util.Log.e("EternityMacro", "Automation OCR failed", error);
+                    finishQuestScan("Screen text scan failed");
+                })
+                .addOnCompleteListener(task -> {
+                    bitmap.recycle();
+                    recognizer.close();
+                });
+    }
+
+    private void updateBackpackStatus(String recognizedText) {
+        if (!backpackMonitoringEnabled) return;
+        String normalized = recognizedText.toLowerCase(java.util.Locale.ROOT);
+        String patterns = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString("backpack_full_patterns", DEFAULT_BACKPACK_PATTERNS);
+        for (String pattern : patterns.split("[\\n,;]")) {
+            String phrase = pattern.trim().toLowerCase(java.util.Locale.ROOT);
+            if (!phrase.isEmpty() && normalized.contains(phrase)) {
+                saveBackpackStatus("Likely full · matched \"" + pattern.trim() + "\"");
+                return;
+            }
+        }
+        java.util.regex.Matcher percentage = java.util.regex.Pattern
+                .compile("(\\d{1,3})\\s*%").matcher(normalized);
+        int threshold = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getInt("backpack_full_threshold", 95);
+        threshold = Math.max(50, Math.min(100, threshold));
+        while (percentage.find()) {
+            int amount = Integer.parseInt(percentage.group(1));
+            if (amount >= threshold && amount <= 100) {
+                saveBackpackStatus("Likely full · OCR saw " + amount + "%");
+                return;
+            }
+        }
+        saveBackpackStatus("No fullness signal in latest scan");
+    }
+
+    private void saveBackpackStatus(String status) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString("backpack_status", status).apply();
+    }
+
+    /*
+     * Quest detection uses exact visible labels to avoid treating quest
+     * descriptions as buttons.
+     */
+    private int questButtonPriority(String label) {
+        switch (label) {
+            case "claim reward":
+            case "claim":
+                return 0;
+            case "accept quest":
+            case "accept":
+                return 1;
+            default:
+                return Integer.MAX_VALUE;
+        }
     }
 
     public void analyzeCurrentScreen(ScreenAnalysisCallback callback) {
@@ -197,98 +371,6 @@ public class BeeMacroAccessibilityService extends AccessibilityService {
         void onFailure(String message);
     }
 
-    private void scanQuestButtons() {
-        if (!questAutomationEnabled || questScanInProgress) return;
-        if (!isRobloxForeground()) {
-            handler.postDelayed(questScanRunnable, QUEST_SCAN_INTERVAL_MS);
-            return;
-        }
-        if (System.currentTimeMillis() - lastQuestActionAt < QUEST_ACTION_COOLDOWN_MS) {
-            handler.postDelayed(questScanRunnable, QUEST_SCAN_INTERVAL_MS);
-            return;
-        }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            setStatus("Auto quest buttons need Android 11+");
-            setQuestAutomationEnabled(false);
-            return;
-        }
-
-        questScanInProgress = true;
-        handler.removeCallbacks(routeStepRunnable);
-        takeScreenshot(Display.DEFAULT_DISPLAY, command -> handler.post(command),
-                new TakeScreenshotCallback() {
-                    @Override
-                    public void onSuccess(ScreenshotResult result) {
-                        Bitmap bitmap = copyScreenshot(result);
-                        if (bitmap == null) {
-                            finishQuestScan("Screen capture unavailable");
-                            return;
-                        }
-                        recognizeQuestButton(bitmap);
-                    }
-
-                    @Override
-                    public void onFailure(int errorCode) {
-                        android.util.Log.w("EternityMacro",
-                                "Auto quest screen capture failed with code " + errorCode);
-                        finishQuestScan("Auto quest scan failed");
-                    }
-                });
-    }
-
-    private void recognizeQuestButton(Bitmap bitmap) {
-        TextRecognizer recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
-        recognizer.process(InputImage.fromBitmap(bitmap, 0))
-                .addOnSuccessListener(result -> {
-                    if (!questAutomationEnabled) {
-                        finishQuestScan("Auto quest disabled");
-                        return;
-                    }
-                    if (!isRobloxForeground()) {
-                        finishQuestScan("Roblox is not active");
-                        return;
-                    }
-                    Rect target = null;
-                    int bestPriority = Integer.MAX_VALUE;
-                    for (com.google.mlkit.vision.text.Text.TextBlock block : result.getTextBlocks()) {
-                        String label = block.getText().trim().replaceAll("\\s+", " ")
-                                .toLowerCase(java.util.Locale.ROOT);
-                        int priority = questButtonPriority(label);
-                        if (priority < bestPriority && block.getBoundingBox() != null) {
-                            bestPriority = priority;
-                            target = block.getBoundingBox();
-                        }
-                    }
-                    if (target == null) {
-                        finishQuestScan(running ? "Route running · no quest button found"
-                                : "Auto quest · waiting for a button");
-                        return;
-                    }
-                    tapQuestButton(bitmap, target);
-                })
-                .addOnFailureListener(error -> {
-                    android.util.Log.e("EternityMacro", "Auto quest OCR failed", error);
-                    finishQuestScan("Auto quest text recognition failed");
-                })
-                .addOnCompleteListener(task -> {
-                    bitmap.recycle();
-                    recognizer.close();
-                });
-    }
-
-    private int questButtonPriority(String label) {
-        switch (label) {
-            case "claim reward":
-            case "claim":
-                return 0;
-            case "accept quest":
-            case "accept":
-                return 1;
-            default:
-                return Integer.MAX_VALUE;
-        }
-    }
-
     private void tapQuestButton(Bitmap bitmap, Rect bounds) {
         if (!questAutomationEnabled || !isRobloxForeground()) {
             finishQuestScan("Roblox is not active");
@@ -326,8 +408,8 @@ public class BeeMacroAccessibilityService extends AccessibilityService {
             long remainingDelay = Math.max(0, routeReadyAtMillis - System.currentTimeMillis());
             scheduleRouteStep(remainingDelay);
         }
-        if (questAutomationEnabled) {
-            handler.postDelayed(questScanRunnable, QUEST_SCAN_INTERVAL_MS);
+        if (isScreenMonitoringEnabled()) {
+            handler.postDelayed(questScanRunnable, scanIntervalMillis());
         }
     }
 
